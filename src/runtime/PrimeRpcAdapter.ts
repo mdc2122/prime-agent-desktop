@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AgentEvent, ExtensionUiRequest, TimelineEvent } from "../types";
+import type { AgentEvent, ExtensionUiRequest, RemoteTarget, TimelineEvent } from "../types";
 import type { AgentAdapter } from "./AgentAdapter";
 
 type JsonObject = Record<string, unknown>;
@@ -16,6 +16,7 @@ type PendingCommand = {
 export type PrimeRpcAdapterOptions = {
   cwd: string;
   observeAgentId?: string;
+  remote?: RemoteTarget | null;
 };
 
 const now = () => new Date().toLocaleTimeString([], { hour12: false });
@@ -116,6 +117,7 @@ export class PrimeRpcAdapter implements AgentAdapter {
       const runtime = await invoke<RuntimeInfo>("prime_rpc_start", {
         cwd: this.options.cwd,
         observeAgentId: this.options.observeAgentId ?? null,
+        remote: this.options.remote ?? null,
       });
       this.connected = true;
 

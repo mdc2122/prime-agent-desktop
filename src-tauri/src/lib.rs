@@ -55,6 +55,13 @@ struct ProviderConfigInput {
     make_default: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteTarget {
+    ssh_host: String,
+    remote_cwd: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveAgentSummary {
@@ -407,6 +414,74 @@ fn resolve_prime_agent() -> Result<PathBuf, String> {
     Err("Prime Agent was not found. Install it with the official installer, or set PRIME_AGENT_BIN to the executable path.".to_string())
 }
 
+fn shell_escape(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn remote_prime_path() -> String {
+    env::var("PRIME_REMOTE_PATH").unwrap_or_else(|_| {
+        "/opt/homebrew/bin:/Users/studio2/.local/bin:/usr/bin:/bin".to_string()
+    })
+}
+
+fn normalize_remote_path(path: &str) -> String {
+    path.trim_end_matches('/').to_string()
+}
+
+fn remote_paths_match(project: &str, session_cwd: &str) -> bool {
+    normalize_remote_path(project) == normalize_remote_path(session_cwd)
+}
+
+fn run_ssh_capture(host: &str, remote_script: &str) -> Result<Vec<u8>, String> {
+    let output = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host])
+        .arg(remote_script)
+        .output()
+        .map_err(|error| format!("Could not SSH to {host}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!("SSH {host} failed: {detail}"));
+    }
+    Ok(output.stdout)
+}
+
+fn run_prime_agent_json_remote(host: &str, args: &[&str]) -> Result<Value, String> {
+    let path = shell_escape(&remote_prime_path());
+    let joined = args
+        .iter()
+        .map(|arg| shell_escape(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!("export PATH={path}; prime-agent {joined}");
+    let stdout = run_ssh_capture(host, &script)?;
+    serde_json::from_slice(&stdout)
+        .map_err(|error| format!("Could not parse remote prime-agent JSON output: {error}"))
+}
+
+fn build_remote_observe_command(host: &str, remote_cwd: &str) -> Command {
+    let path = shell_escape(&remote_prime_path());
+    let cwd = shell_escape(remote_cwd);
+    let script = format!(
+        "export PATH={path}; cd {cwd}; SOCKET=$(prime-agent status 2>/dev/null | awk '/daemon.sock/{{print $1; exit}}'); \
+if [ -z \"$SOCKET\" ]; then echo 'Prime Agent daemon socket was not found on the remote host.' >&2; exit 1; fi; \
+exec prime-agent --mode rpc --daemon-socket \"$SOCKET\" --no-session --offline"
+    );
+    let mut command = Command::new("ssh");
+    command
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
 fn run_prime_agent_json(binary: &Path, args: &[&str]) -> Result<Value, String> {
     let output = Command::new(binary)
         .args(args)
@@ -477,17 +552,29 @@ fn u64_field(value: &Value, key: &str) -> u64 {
 }
 
 #[tauri::command]
-fn prime_list_agents(project_cwd: Option<String>) -> Result<Vec<LiveAgentSummary>, String> {
-    let binary = resolve_prime_agent()?;
-    let payload = run_prime_agent_json(&binary, &["list", "--json"])?;
+fn prime_list_agents(
+    project_cwd: Option<String>,
+    remote: Option<RemoteTarget>,
+) -> Result<Vec<LiveAgentSummary>, String> {
+    let payload = if let Some(ref target) = remote {
+        run_prime_agent_json_remote(&target.ssh_host, &["list", "--json"])?
+    } else {
+        let binary = resolve_prime_agent()?;
+        run_prime_agent_json(&binary, &["list", "--json"])?
+    };
     let sessions = payload
         .get("sessions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let project_canonical = project_cwd
-        .as_deref()
-        .and_then(canonical_path);
+    let project_canonical = if remote.is_some() {
+        project_cwd.as_deref().map(normalize_remote_path)
+    } else {
+        project_cwd
+            .as_deref()
+            .and_then(canonical_path)
+            .map(|path| path.to_string_lossy().into_owned())
+    };
 
     let mut agents = Vec::new();
     for session in sessions {
@@ -495,9 +582,15 @@ fn prime_list_agents(project_cwd: Option<String>) -> Result<Vec<LiveAgentSummary
             continue;
         }
         let cwd = string_field(&session, "cwd");
-        if let Some(ref canonical) = project_canonical {
-            let session_canonical = canonical_path(&cwd);
-            if session_canonical.as_ref() != Some(canonical) {
+        if let Some(ref project_path) = project_canonical {
+            let matches = if remote.is_some() {
+                remote_paths_match(project_path, &cwd)
+            } else {
+                canonical_path(&cwd)
+                    .map(|session_path| session_path.to_string_lossy() == project_path.as_str())
+                    .unwrap_or(false)
+            };
+            if !matches {
                 continue;
             }
         }
@@ -591,20 +684,47 @@ fn stop_process(manager: &RpcManager) {
 }
 
 #[tauri::command]
+fn prime_remote_probe(remote: RemoteTarget) -> Result<String, String> {
+    let path = shell_escape(&remote_prime_path());
+    let cwd = shell_escape(&remote.remote_cwd);
+    let script = format!(
+        "export PATH={path}; test -d {cwd} && prime-agent list --json | head -c 1 >/dev/null && echo ok"
+    );
+    let output = run_ssh_capture(&remote.ssh_host, &script)?;
+    let text = String::from_utf8_lossy(&output).trim().to_string();
+    if text == "ok" {
+        Ok(format!(
+            "Connected to {}:{}",
+            remote.ssh_host, remote.remote_cwd
+        ))
+    } else {
+        Err(format!(
+            "Unexpected probe response from {}.",
+            remote.ssh_host
+        ))
+    }
+}
+
+#[tauri::command]
 fn prime_rpc_start(
     app: AppHandle,
     manager: tauri::State<RpcManager>,
     cwd: String,
     observe_agent_id: Option<String>,
+    remote: Option<RemoteTarget>,
 ) -> Result<RuntimeInfo, String> {
-    let cwd_path = Path::new(&cwd)
-        .canonicalize()
-        .map_err(|error| format!("Cannot open project folder: {error}"))?;
-    if !cwd_path.is_dir() {
-        return Err("The selected project path is not a directory.".to_string());
-    }
+    let display_cwd = if let Some(ref target) = remote {
+        target.remote_cwd.clone()
+    } else {
+        let cwd_path = Path::new(&cwd)
+            .canonicalize()
+            .map_err(|error| format!("Cannot open project folder: {error}"))?;
+        if !cwd_path.is_dir() {
+            return Err("The selected project path is not a directory.".to_string());
+        }
+        cwd_path.to_string_lossy().into_owned()
+    };
 
-    let binary = resolve_prime_agent()?;
     let mut slot = manager
         .process
         .lock()
@@ -613,36 +733,62 @@ fn prime_rpc_start(
         return Err("Prime Agent RPC is already running.".to_string());
     }
 
-    let mut search_paths = binary
-        .parent()
-        .map(Path::to_path_buf)
-        .into_iter()
-        .collect::<Vec<_>>();
-    if let Some(paths) = env::var_os("PATH") {
-        search_paths.extend(env::split_paths(&paths));
-    }
-    let process_path = env::join_paths(search_paths)
-        .map_err(|error| format!("Could not prepare the Prime Agent PATH: {error}"))?;
+    let binary_path = if let Some(ref target) = remote {
+        format!("ssh://{}/prime-agent", target.ssh_host)
+    } else {
+        resolve_prime_agent()?.to_string_lossy().into_owned()
+    };
 
-    let mut command = Command::new(&binary);
-    command
-        .arg("--mode")
-        .arg("rpc")
-        .current_dir(&cwd_path)
-        .env("PATH", process_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = if let Some(ref target) = remote {
+        if observe_agent_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
+            return Err(
+                "Remote connections support observe mode only. Attach to a live session."
+                    .to_string(),
+            );
+        }
+        build_remote_observe_command(&target.ssh_host, &target.remote_cwd)
+    } else {
+        let binary = resolve_prime_agent()?;
+        let cwd_path = Path::new(&display_cwd);
+        let mut search_paths = binary
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(paths) = env::var_os("PATH") {
+            search_paths.extend(env::split_paths(&paths));
+        }
+        let process_path = env::join_paths(search_paths)
+            .map_err(|error| format!("Could not prepare the Prime Agent PATH: {error}"))?;
 
-    if let Some(agent_id) = observe_agent_id.as_deref().filter(|value| !value.is_empty()) {
-        let daemon_socket = resolve_daemon_socket(&binary)?;
-        command
-            .arg("--daemon-socket")
-            .arg(daemon_socket)
-            .arg("--no-session")
-            .arg("--offline");
-        let _ = agent_id;
-    }
+        let mut local_command = Command::new(&binary);
+        local_command
+            .arg("--mode")
+            .arg("rpc")
+            .current_dir(cwd_path)
+            .env("PATH", process_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if observe_agent_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .is_some()
+        {
+            let daemon_socket = resolve_daemon_socket(&binary)?;
+            local_command
+                .arg("--daemon-socket")
+                .arg(daemon_socket)
+                .arg("--no-session")
+                .arg("--offline");
+        }
+        local_command
+    };
 
     let mut child = command
         .spawn()
@@ -698,8 +844,8 @@ fn prime_rpc_start(
     });
 
     Ok(RuntimeInfo {
-        binary_path: binary.to_string_lossy().into_owned(),
-        cwd: cwd_path.to_string_lossy().into_owned(),
+        binary_path,
+        cwd: display_cwd,
         pid,
     })
 }
@@ -743,6 +889,7 @@ pub fn run() {
             prime_rpc_send,
             prime_rpc_stop,
             prime_list_agents,
+            prime_remote_probe,
             prime_config_status,
             prime_save_provider,
             prime_save_service_credential

@@ -1,10 +1,12 @@
 import { Radio, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { LiveAgent } from "../types";
+import type { LiveAgent, RemoteTarget } from "../types";
 
 type AttachSessionDialogProps = {
   projectPath: string;
+  remote?: RemoteTarget | null;
+  observeOnly?: boolean;
   onAttach: (agent: LiveAgent) => void;
   onNewSession: () => void;
   onClose: () => void;
@@ -14,7 +16,7 @@ function displayError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function AttachSessionDialog({ projectPath, onAttach, onNewSession, onClose }: AttachSessionDialogProps) {
+export function AttachSessionDialog({ projectPath, remote, observeOnly = false, onAttach, onNewSession, onClose }: AttachSessionDialogProps) {
   const [agents, setAgents] = useState<LiveAgent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -23,7 +25,10 @@ export function AttachSessionDialog({ projectPath, onAttach, onNewSession, onClo
     let cancelled = false;
     setLoading(true);
     setError("");
-    void invoke<LiveAgent[]>("prime_list_agents", { projectCwd: projectPath })
+    void invoke<LiveAgent[]>("prime_list_agents", {
+      projectCwd: remote?.remoteCwd ?? projectPath,
+      remote: remote ?? null,
+    })
       .then((items) => {
         if (cancelled) return;
         setAgents(items);
@@ -38,7 +43,11 @@ export function AttachSessionDialog({ projectPath, onAttach, onNewSession, onClo
     return () => {
       cancelled = true;
     };
-  }, [projectPath]);
+  }, [projectPath, remote]);
+
+  const locationLabel = remote
+    ? `${remote.sshHost}:${remote.remoteCwd}`
+    : projectPath;
 
   return (
     <div className="onboarding-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -47,9 +56,10 @@ export function AttachSessionDialog({ projectPath, onAttach, onNewSession, onClo
         <h1 id="attach-title">Attach to a running agent</h1>
         <p>
           Watch and steer an existing Prime Agent worker without starting a new session. Uses the daemon observer — no extra Composer windows.
+          {remote && <> Remote host: <code>{locationLabel}</code>.</>}
         </p>
 
-        {loading && <p className="attach-state">Scanning for live agents in this project…</p>}
+        {loading && <p className="attach-state">Scanning for live agents{remote ? " on the remote host" : " in this project"}…</p>}
         {!loading && error && <p className="attach-state attach-error">{error}</p>}
 
         {!loading && !error && agents.length > 0 && (
@@ -77,10 +87,12 @@ export function AttachSessionDialog({ projectPath, onAttach, onNewSession, onClo
 
         <div className="attach-actions">
           <button className="secondary-button" onClick={onClose} type="button">Cancel</button>
-          <button className="primary-button" onClick={onNewSession} type="button">
-            <Sparkles size={14} />
-            Start new session
-          </button>
+          {!observeOnly && (
+            <button className="primary-button" onClick={onNewSession} type="button">
+              <Sparkles size={14} />
+              Start new session
+            </button>
+          )}
         </div>
       </section>
     </div>

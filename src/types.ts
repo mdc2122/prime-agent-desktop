@@ -1,9 +1,16 @@
+export type RemoteTarget = {
+  sshHost: string;
+  remoteCwd: string;
+  label?: string;
+};
+
 export type Project = {
   id: string;
   name: string;
   branch: string;
   status: "active" | "idle";
   path?: string;
+  remote?: RemoteTarget;
 };
 
 export type AgentNode = {
