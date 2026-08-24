@@ -29,7 +29,7 @@ function textFromContent(value: unknown): string {
   return value.map((item) => {
     const block = asObject(item);
     if (block?.type === "text" && typeof block.text === "string") return block.text;
-    if (block?.type === "thinking" && typeof block.thinking === "string") return "";
+    if (block?.type === "thinking" && typeof block.thinking === "string") return block.thinking;
     return "";
   }).filter(Boolean).join("\n");
 }
@@ -68,6 +68,26 @@ function timelineFromMessage(message: JsonObject, index: number): TimelineEvent[
     const detail = textFromContent(message.content);
     if (!detail) return [];
     return [{ id: `hist-assistant-${index}`, time, type: "thought", title: "Prime Agent", detail, status: "success" }];
+  }
+  if (role === "custom") {
+    const customType = String(message.customType ?? "custom");
+    const detail = typeof message.content === "string"
+      ? message.content
+      : textFromContent(message.content);
+    if (!detail.trim()) return [];
+    const title = customType === "goal_context"
+      ? "Goal heartbeat"
+      : customType.replace(/_/g, " ");
+    const tab = customType === "goal_context" ? "memory" as const : "checkpoint" as const;
+    return [{
+      id: `hist-custom-${index}`,
+      time,
+      type: tab === "memory" ? "checkpoint" : "checkpoint",
+      title,
+      detail: detail.length > 900 ? `${detail.slice(0, 900)}…` : detail,
+      meta: customType,
+      status: "success",
+    }];
   }
   if (role === "bashExecution") {
     const command = typeof message.command === "string" ? message.command : "bash";
@@ -175,13 +195,47 @@ export class PrimeRpcAdapter implements AgentAdapter {
     const response = await this.command("observe", { activeSessionId });
     const data = asObject(response.data);
     const messages = Array.isArray(data?.messages) ? data.messages : [];
-    messages.forEach((message, index) => {
+    const recent = messages.length > 120 ? messages.slice(-120) : messages;
+    recent.forEach((message, index) => {
       const object = asObject(message);
       if (!object) return;
       for (const event of timelineFromMessage(object, index)) {
         this.emit({ type: "timeline", event });
       }
     });
+    if (messages.length > recent.length) {
+      this.emit({
+        type: "timeline",
+        event: {
+          id: `hist-truncated-${Date.now()}`,
+          time: now(),
+          type: "checkpoint",
+          title: "Earlier history hidden",
+          detail: `Showing the latest ${recent.length} of ${messages.length} session messages.`,
+          status: "success",
+        },
+      });
+    }
+    try {
+      const state = await this.command("get_state");
+      const goal = asObject(asObject(state.data)?.goal);
+      if (goal) {
+        this.emit({
+          type: "timeline",
+          event: {
+            id: `goal-state-${Date.now()}`,
+            time: now(),
+            type: "checkpoint",
+            title: `Goal · ${String(goal.status ?? "unknown")}`,
+            detail: goal.active ? "Goal thread active" : "Goal idle",
+            meta: `continuations ${String(goal.continuationsUsed ?? 0)}`,
+            status: "success",
+          },
+        });
+      }
+    } catch {
+      // get_state is optional for observers
+    }
   }
 
   async disconnect(): Promise<void> {

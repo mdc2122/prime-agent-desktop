@@ -12,17 +12,38 @@ import type { AgentAdapter } from "./runtime/AgentAdapter";
 import { MockAgentAdapter } from "./runtime/MockAgentAdapter";
 import { PrimeRpcAdapter } from "./runtime/PrimeRpcAdapter";
 import type { ExtensionUiRequest, LiveAgent, Project, RemoteTarget, ScheduleEntry, TimelineEvent } from "./types";
-import { loadRemoteTarget, remoteProjectLabel, saveRemoteTarget, STUDIO2_REMOTE_DEFAULT } from "./remote";
+import {
+  loadLocalProjectPath,
+  loadObserveAgentId,
+  loadRemoteTarget,
+  migrateLegacyObserveId,
+  pickInitialWorkspace,
+  remoteProjectLabel,
+  saveActiveWorkspace,
+  saveLocalProjectPath,
+  saveObserveAgentId,
+  saveRemoteTarget,
+  STUDIO2_REMOTE_DEFAULT,
+  type WorkspaceId,
+} from "./remote";
 
 type RuntimeStatus = "disconnected" | "connecting" | "idle" | "running" | "waiting" | "error";
 type SessionMode = "pending" | "new" | "observe";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
-const savedRemoteTarget = isTauri ? loadRemoteTarget() : null;
-const savedProjectPath = isTauri
-  ? localStorage.getItem("prime-agent-project") ?? savedRemoteTarget?.remoteCwd ?? ""
+
+const bootRemoteTarget = isTauri ? loadRemoteTarget() : null;
+if (isTauri && bootRemoteTarget) {
+  migrateLegacyObserveId(bootRemoteTarget);
+}
+const bootLocalPath = isTauri ? loadLocalProjectPath() : "";
+const bootWorkspace = isTauri ? pickInitialWorkspace(bootLocalPath, bootRemoteTarget) : null;
+const bootObserveAgentId = isTauri && bootWorkspace
+  ? loadObserveAgentId(bootWorkspace, bootLocalPath, bootRemoteTarget)
   : "";
-const savedObserveAgentId = isTauri ? localStorage.getItem("prime-agent-observe-id") ?? "" : "";
+const bootSessionMode: SessionMode = isTauri
+  ? (bootWorkspace && bootObserveAgentId ? "observe" : bootWorkspace ? "pending" : "pending")
+  : "new";
 
 function displayError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -33,26 +54,47 @@ function folderName(path: string) {
 }
 
 export function App() {
-  const [remoteTarget, setRemoteTarget] = useState<RemoteTarget | null>(savedRemoteTarget);
-  const [projectPath, setProjectPath] = useState(savedProjectPath);
-  const [selectedProject, setSelectedProject] = useState(isTauri ? (savedRemoteTarget ? "remote" : "local") : "dashboard");
-  const [sessionMode, setSessionMode] = useState<SessionMode>(isTauri && savedProjectPath ? "pending" : "new");
-  const [observeAgentId, setObserveAgentId] = useState(savedObserveAgentId);
-  const [observeLabel, setObserveLabel] = useState(savedObserveAgentId);
-  const [showAttachDialog, setShowAttachDialog] = useState(isTauri && Boolean(savedProjectPath));
+  const [remoteTarget, setRemoteTarget] = useState<RemoteTarget | null>(bootRemoteTarget);
+  const [localProjectPath, setLocalProjectPath] = useState(bootLocalPath);
+  const [selectedProject, setSelectedProject] = useState<WorkspaceId | "dashboard">(
+    isTauri ? (bootWorkspace ?? "local") : "dashboard",
+  );
+  const [sessionMode, setSessionMode] = useState<SessionMode>(bootSessionMode);
+  const [observeAgentId, setObserveAgentId] = useState(bootObserveAgentId);
+  const [observeLabel, setObserveLabel] = useState(bootObserveAgentId);
+  const [showAttachDialog, setShowAttachDialog] = useState(
+    isTauri && Boolean(bootWorkspace) && !bootObserveAgentId,
+  );
+  const [showAddWorkspaceDialog, setShowAddWorkspaceDialog] = useState(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>("agents");
   const [timeline, setTimeline] = useState<TimelineEvent[]>(isTauri ? [] : initialTimeline);
   const [approvalState, setApprovalState] = useState<"pending" | "approved" | "rejected">("pending");
   const [pendingRequest, setPendingRequest] = useState<ExtensionUiRequest | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(true);
   const [schedules, setSchedules] = useState<ScheduleEntry[]>(initialSchedules);
-  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(isTauri && projectPath && sessionMode !== "pending" ? "connecting" : "disconnected");
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(
+    isTauri && bootWorkspace && sessionMode !== "pending" ? "connecting" : "disconnected",
+  );
   const [runtimeLabel, setRuntimeLabel] = useState(isTauri ? "Prime Agent" : "Demo runtime");
-  const [runtimeDetail, setRuntimeDetail] = useState(isTauri ? "Choose a project to connect" : "Interactive preview");
-  const [taskTitle, setTaskTitle] = useState(isTauri ? "New Prime Agent session" : "Fix the flaky billing tests");
+  const [runtimeDetail, setRuntimeDetail] = useState(isTauri ? "Choose a workspace to connect" : "Interactive preview");
+  const [taskTitle, setTaskTitle] = useState(
+    isTauri
+      ? (bootObserveAgentId
+        ? `Live · ${bootObserveAgentId}`
+        : bootWorkspace === "remote" && bootRemoteTarget
+          ? remoteProjectLabel(bootRemoteTarget)
+          : bootWorkspace === "local" && bootLocalPath
+            ? folderName(bootLocalPath)
+            : "New Prime Agent session")
+      : "Fix the flaky billing tests",
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [confirmNewTask, setConfirmNewTask] = useState(false);
+
+  const activeWorkspace = selectedProject === "local" || selectedProject === "remote" ? selectedProject : null;
+  const activeRemote = activeWorkspace === "remote" ? remoteTarget : null;
+  const effectiveCwd = activeRemote?.remoteCwd ?? (activeWorkspace === "local" ? localProjectPath : "");
 
   const projectList = useMemo<Project[]>(() => {
     if (!isTauri) return projects;
@@ -62,37 +104,43 @@ export function App() {
         id: "remote",
         name: remoteProjectLabel(remoteTarget),
         branch: `ssh ${remoteTarget.sshHost}`,
-        status: "active",
+        status: activeWorkspace === "remote" ? "active" : "idle",
         path: remoteTarget.remoteCwd,
         remote: remoteTarget,
       });
     }
-    if (projectPath && !remoteTarget) {
-      items.push({ id: "local", name: folderName(projectPath), branch: "working tree", status: "active", path: projectPath });
+    if (localProjectPath) {
+      items.push({
+        id: "local",
+        name: folderName(localProjectPath),
+        branch: "this Mac",
+        status: activeWorkspace === "local" ? "active" : "idle",
+        path: localProjectPath,
+      });
     }
     return items;
-  }, [projectPath, remoteTarget]);
+  }, [activeWorkspace, localProjectPath, remoteTarget]);
 
   const project = useMemo(
-    () => projectList.find((item) => item.id === selectedProject) ?? projectList[0] ?? { id: "empty", name: "Choose a project", branch: "—", status: "idle" as const },
+    () => projectList.find((item) => item.id === selectedProject) ?? projectList[0] ?? { id: "empty", name: "Choose a workspace", branch: "—", status: "idle" as const },
     [projectList, selectedProject],
   );
 
   const adapter = useMemo<AgentAdapter>(() => {
-    if (!isTauri || !projectPath || sessionMode === "pending") return new MockAgentAdapter();
+    if (!isTauri || !effectiveCwd || sessionMode === "pending") return new MockAgentAdapter();
     return new PrimeRpcAdapter({
-      cwd: remoteTarget?.remoteCwd ?? projectPath,
+      cwd: effectiveCwd,
       observeAgentId: sessionMode === "observe" ? observeAgentId : undefined,
-      remote: remoteTarget,
+      remote: activeRemote,
     });
-  }, [observeAgentId, projectPath, remoteTarget, runtimeRevision, sessionMode]);
+  }, [activeRemote, effectiveCwd, observeAgentId, runtimeRevision, sessionMode]);
 
   const visibleAgents = useMemo(() => isTauri ? [{
     id: sessionMode === "observe" ? observeAgentId || "prime-agent" : "prime-agent",
     name: sessionMode === "observe" ? `Live · ${observeLabel || observeAgentId}` : "Prime Agent",
     detail: sessionMode === "observe"
-      ? remoteTarget
-        ? `Observing ${remoteTarget.sshHost} via SSH`
+      ? activeRemote
+        ? `Observing ${activeRemote.sshHost} via SSH`
         : "Observing a resident worker via daemon RPC"
       : runtimeStatus === "running"
         ? "Working in the selected project"
@@ -103,10 +151,10 @@ export function App() {
             : "Runtime unavailable",
     status: runtimeStatus === "running" ? "live" as const : runtimeStatus === "waiting" ? "waiting" as const : "done" as const,
     depth: 0,
-  }] : timeline.length > 0 ? agents : [], [observeAgentId, observeLabel, remoteTarget, runtimeStatus, sessionMode, timeline.length]);
+  }] : timeline.length > 0 ? agents : [], [activeRemote, observeAgentId, observeLabel, runtimeStatus, sessionMode, timeline.length]);
 
   useEffect(() => {
-    if (!isTauri || !projectPath || sessionMode === "pending") return;
+    if (!isTauri || !effectiveCwd || sessionMode === "pending") return;
     let disposed = false;
     const unsubscribe = adapter.subscribe((event) => {
       if (event.type === "timeline") {
@@ -144,7 +192,7 @@ export function App() {
       unsubscribe();
       void adapter.disconnect();
     };
-  }, [adapter, projectPath, sessionMode]);
+  }, [adapter, effectiveCwd, sessionMode]);
 
   useEffect(() => {
     if (!confirmNewTask) return;
@@ -155,19 +203,51 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [confirmNewTask]);
 
+  function switchWorkspace(
+    workspace: WorkspaceId,
+    context?: { localPath?: string; remote?: RemoteTarget | null },
+  ) {
+    const localPath = context?.localPath ?? localProjectPath;
+    const remote = context?.remote !== undefined ? context.remote : remoteTarget;
+    const observeId = loadObserveAgentId(workspace, localPath, remote);
+    setSelectedProject(workspace);
+    saveActiveWorkspace(workspace);
+    if (context?.localPath !== undefined) setLocalProjectPath(context.localPath);
+    if (context?.remote !== undefined) setRemoteTarget(context.remote);
+    setSessionMode(observeId ? "observe" : "pending");
+    setObserveAgentId(observeId);
+    setObserveLabel(observeId);
+    setTaskTitle(
+      observeId
+        ? `Live · ${observeId}`
+        : workspace === "remote" && remote
+          ? remoteProjectLabel(remote)
+          : localPath
+            ? folderName(localPath)
+            : "New Prime Agent session",
+    );
+    setTimeline([]);
+    setPendingRequest(null);
+    setApprovalState("pending");
+    setDiffExpanded(true);
+    setShowAttachDialog(!observeId);
+    setRuntimeRevision((value) => value + 1);
+  }
+
   function beginSession(mode: SessionMode, agent?: LiveAgent) {
+    if (!activeWorkspace) return;
     if (mode === "observe" && agent) {
       setSessionMode("observe");
       setObserveAgentId(agent.id);
       setObserveLabel(agent.summary || agent.id);
       setTaskTitle(agent.summary || agent.firstMessage || agent.id);
-      localStorage.setItem("prime-agent-observe-id", agent.id);
+      saveObserveAgentId(activeWorkspace, localProjectPath, remoteTarget, agent.id);
     } else {
       setSessionMode("new");
       setObserveAgentId("");
       setObserveLabel("");
       setTaskTitle("New Prime Agent session");
-      localStorage.removeItem("prime-agent-observe-id");
+      saveObserveAgentId(activeWorkspace, localProjectPath, remoteTarget, null);
     }
     setShowAttachDialog(false);
     setRuntimeRevision((value) => value + 1);
@@ -176,34 +256,62 @@ export function App() {
   async function chooseProject() {
     if (!isTauri) return;
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({ directory: true, multiple: false, title: "Choose a project for Prime Agent" });
+    const selected = await open({ directory: true, multiple: false, title: "Choose a local project for Prime Agent" });
     if (typeof selected !== "string") return;
-    saveRemoteTarget(null);
-    setRemoteTarget(null);
-    localStorage.setItem("prime-agent-project", selected);
-    setSelectedProject("local");
-    setProjectPath(selected);
-    setSessionMode("pending");
-    setShowAttachDialog(true);
+    saveLocalProjectPath(selected);
+    setShowAddWorkspaceDialog(false);
+    switchWorkspace("local", { localPath: selected });
   }
 
   async function connectStudio2Remote(target: RemoteTarget = STUDIO2_REMOTE_DEFAULT) {
     if (!isTauri) return;
     saveRemoteTarget(target);
-    setRemoteTarget(target);
-    localStorage.removeItem("prime-agent-project");
-    setSelectedProject("remote");
-    setProjectPath(target.remoteCwd);
-    setSessionMode("pending");
-    setShowAttachDialog(true);
+    setShowAddWorkspaceDialog(false);
+    switchWorkspace("remote", { remote: target });
   }
 
+  const inspectorMemories = useMemo(() => {
+    if (!isTauri) return memories;
+    return timeline
+      .filter((event) => event.meta === "goal_context" || event.title === "Goal heartbeat")
+      .slice(-8)
+      .map((event) => ({
+        id: event.id,
+        time: event.time,
+        title: event.title,
+        detail: event.detail ?? "",
+        context: event.meta ?? "session",
+      }));
+  }, [isTauri, timeline]);
+
+  const inspectorRefinements = useMemo(() => {
+    if (!isTauri) return refinements;
+    return timeline
+      .filter((event) => event.type === "tool" || event.title.toLowerCase().includes("compact"))
+      .slice(-6)
+      .map((event) => ({
+        id: event.id,
+        time: event.time,
+        type: "skill" as const,
+        title: event.title,
+        detail: event.detail ?? event.meta ?? "",
+        additions: 0,
+        removals: 0,
+      }));
+  }, [isTauri, timeline]);
+
   function openAttachDialog() {
-    if (!projectPath) {
-      void chooseProject();
+    if (!effectiveCwd) {
+      setShowAddWorkspaceDialog(true);
       return;
     }
     setShowAttachDialog(true);
+  }
+
+  function handleSelectProject(id: string) {
+    if (id === "local" || id === "remote") {
+      switchWorkspace(id);
+    }
   }
 
   function toggleSchedule(id: string) {
@@ -255,12 +363,13 @@ export function App() {
   }
 
   function resetSession() {
-    if (remoteTarget) {
+    if (!activeWorkspace) return;
+    if (activeRemote) {
       setSessionMode("pending");
       setObserveAgentId("");
       setObserveLabel("");
-      setTaskTitle(remoteProjectLabel(remoteTarget));
-      localStorage.removeItem("prime-agent-observe-id");
+      setTaskTitle(remoteProjectLabel(activeRemote));
+      saveObserveAgentId(activeWorkspace, localProjectPath, remoteTarget, null);
       setShowAttachDialog(true);
     } else {
       beginSession("new");
@@ -275,11 +384,11 @@ export function App() {
   }
 
   function handleNewTask() {
-    if (!projectPath && !remoteTarget && isTauri) {
-      void chooseProject();
+    if (!localProjectPath && !remoteTarget && isTauri) {
+      setShowAddWorkspaceDialog(true);
       return;
     }
-    if (remoteTarget && sessionMode !== "observe") {
+    if (activeRemote && sessionMode !== "observe") {
       setShowAttachDialog(true);
       return;
     }
@@ -306,15 +415,16 @@ export function App() {
     sessionMode === "pending"
     || (runtimeStatus !== "idle" && runtimeStatus !== "running" && !(runtimeStatus === "waiting" && pendingRequest && ["input", "editor"].includes(pendingRequest.method)))
   );
+  const hasWorkspace = Boolean(localProjectPath || remoteTarget);
 
   return (
     <main className="app-shell">
       <Sidebar
-        onAddProject={() => void chooseProject()}
+        onAddProject={() => setShowAddWorkspaceDialog(true)}
         onNewTask={handleNewTask}
         onOpenSettings={() => setSettingsOpen(true)}
         onReconnect={reconnect}
-        onSelectProject={setSelectedProject}
+        onSelectProject={handleSelectProject}
         projects={projectList}
         runtimeDetail={runtimeDetail}
         runtimeLabel={runtimeLabel}
@@ -329,7 +439,7 @@ export function App() {
               <div><h1>{taskTitle}</h1><span className={`task-status status-${runtimeStatus}`}>{runtimeStatus === "running" ? "Working" : runtimeStatus === "waiting" ? "Needs input" : runtimeStatus === "error" ? "Interrupted" : runtimeStatus === "connecting" ? "Connecting" : sessionMode === "observe" ? "Observing" : "Ready"}</span></div>
               <nav>
                 {runtimeStatus === "error" && <button className="task-action" onClick={reconnect} type="button"><RotateCcw size={14} />Reconnect</button>}
-                {isTauri && projectPath && <button className="task-action" onClick={openAttachDialog} type="button"><Radio size={14} />Attach live</button>}
+                {isTauri && effectiveCwd && <button className="task-action" onClick={openAttachDialog} type="button"><Radio size={14} />Attach live</button>}
                 {hasChanges && <button className="task-action" onClick={reviewChanges} type="button"><FileDiff size={14} />Review changes</button>}
                 <button className="task-action" onClick={handleNewTask} type="button"><Plus size={15} />New task</button>
               </nav>
@@ -369,22 +479,22 @@ export function App() {
           <Inspector
             activeTab={activeTab}
             agents={visibleAgents}
-            memories={isTauri || timeline.length === 0 ? [] : memories}
+            memories={inspectorMemories}
             events={timeline}
             onReviewChanges={reviewChanges}
             onTabChange={setActiveTab}
             onToggleSchedule={toggleSchedule}
-            refinements={isTauri || timeline.length === 0 ? [] : refinements}
-            schedules={isTauri || timeline.length === 0 ? [] : schedules}
+            refinements={inspectorRefinements}
+            schedules={isTauri ? [] : schedules}
           />
         </div>
       </section>
-      {isTauri && !projectPath && !remoteTarget && (
+      {isTauri && !hasWorkspace && (
         <div className="onboarding-backdrop">
           <section className="onboarding-card">
             <span className="eyebrow">CONNECT</span>
-            <h1>Monitor a Prime Agent workspace</h1>
-            <p>Attach to a running worker without spawning extra Composer windows. Local folders run on this Mac; studio2 connects over Tailscale SSH.</p>
+            <h1>Monitor Prime Agent workspaces</h1>
+            <p>Add local sessions on this Mac and studio2 factory sessions over Tailscale SSH. Switch between them in the sidebar anytime.</p>
             <div className="onboarding-actions">
               <button className="primary-button" onClick={() => void connectStudio2Remote()} type="button">
                 <Monitor size={14} />
@@ -396,17 +506,33 @@ export function App() {
           </section>
         </div>
       )}
-      {isTauri && showAttachDialog && (projectPath || remoteTarget) && (
+      {isTauri && showAddWorkspaceDialog && (
+        <div className="onboarding-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setShowAddWorkspaceDialog(false)}>
+          <section aria-labelledby="add-workspace-title" aria-modal="true" className="onboarding-card" role="dialog">
+            <span className="eyebrow">ADD WORKSPACE</span>
+            <h1 id="add-workspace-title">Connect a workspace</h1>
+            <p>Local folders run Prime Agent on this Mac. studio2 connects over Tailscale SSH for observe-only factory sessions.</p>
+            <div className="onboarding-actions">
+              <button className="primary-button" onClick={() => void connectStudio2Remote()} type="button">
+                <Monitor size={14} />
+                studio2 factory (remote)
+              </button>
+              <button className="secondary-button" onClick={() => void chooseProject()} type="button">Local project folder</button>
+            </div>
+            <small>You can keep both workspaces and switch in the sidebar.</small>
+          </section>
+        </div>
+      )}
+      {isTauri && showAttachDialog && effectiveCwd && (
         <AttachSessionDialog
-          observeOnly={Boolean(remoteTarget)}
+          observeOnly={Boolean(activeRemote)}
           onAttach={(agent) => beginSession("observe", agent)}
           onClose={() => {
             setShowAttachDialog(false);
-            if (sessionMode === "pending" && !remoteTarget) beginSession("new");
           }}
           onNewSession={() => beginSession("new")}
-          projectPath={remoteTarget?.remoteCwd ?? projectPath}
-          remote={remoteTarget}
+          projectPath={effectiveCwd}
+          remote={activeRemote}
         />
       )}
       <SettingsCenter

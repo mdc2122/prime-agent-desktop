@@ -32,6 +32,9 @@ export function AttachSessionDialog({ projectPath, remote, observeOnly = false, 
       .then((items) => {
         if (cancelled) return;
         setAgents(items);
+        if (observeOnly && items.length === 1) {
+          onAttach(items[0]);
+        }
       })
       .catch((reason) => {
         if (cancelled) return;

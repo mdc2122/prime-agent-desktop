@@ -86,6 +86,15 @@ npm run desktop
 
 The native app asks for a project folder on first launch and starts the local RPC process there. If `prime-agent` is not on the macOS app PATH, set `PRIME_AGENT_BIN` to its absolute path before launching; common nvm, Volta, and local-bin locations are detected automatically.
 
+### Local and studio2 workspaces
+
+Prime Agent Desktop can keep **both** a local Mac project and a remote studio2 factory workspace in the sidebar at the same time:
+
+- **Local project folder** — runs `prime-agent --mode rpc` on this Mac (new sessions or attach to local daemon workers).
+- **studio2 factory (remote)** — observe-only over Tailscale SSH (`ssh studio2`); lists live agents in the remote project folder and attaches without spawning extra Composer windows.
+
+Use the **+** button in the sidebar to add either workspace. Click a project row to switch; each workspace remembers its own attached live session. Remote observe never starts new sessions on studio2 — attach only.
+
 If the runtime card says **model setup required**, run `prime-agent` once in a terminal and use `/login` (or configure a supported provider API key). The desktop RPC process reuses Prime Agent's local authentication store.
 
 Production checks:
