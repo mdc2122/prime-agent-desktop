@@ -57,6 +57,22 @@ struct ProviderConfigInput {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct LiveAgentSummary {
+    id: String,
+    active_session_id: String,
+    session_id: String,
+    cwd: String,
+    summary: String,
+    first_message: String,
+    model: String,
+    lifecycle: String,
+    message_count: u64,
+    is_streaming: bool,
+    task_state: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ConfigSnapshot {
     configured_providers: Vec<String>,
     default_provider: Option<String>,
@@ -391,6 +407,139 @@ fn resolve_prime_agent() -> Result<PathBuf, String> {
     Err("Prime Agent was not found. Install it with the official installer, or set PRIME_AGENT_BIN to the executable path.".to_string())
 }
 
+fn run_prime_agent_json(binary: &Path, args: &[&str]) -> Result<Value, String> {
+    let output = Command::new(binary)
+        .args(args)
+        .output()
+        .map_err(|error| format!("Could not run prime-agent: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(format!(
+            "prime-agent {} failed: {detail}",
+            args.join(" ")
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not parse prime-agent JSON output: {error}"))
+}
+
+fn resolve_daemon_socket(binary: &Path) -> Result<String, String> {
+    let output = Command::new(binary)
+        .arg("status")
+        .output()
+        .map_err(|error| format!("Could not run prime-agent status: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.contains("daemon.sock") {
+            if let Some(socket) = line.split_whitespace().next() {
+                if socket.ends_with(".sock") {
+                    return Ok(socket.to_string());
+                }
+            }
+        }
+    }
+    Err("Prime Agent daemon socket was not found. Run prime-agent once to start the background service.".to_string())
+}
+
+fn canonical_path(path: &str) -> Option<PathBuf> {
+    Path::new(path).canonicalize().ok()
+}
+
+fn string_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn bool_field(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn u64_field(value: &Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get(key)
+                .and_then(Value::as_i64)
+                .and_then(|value| u64::try_from(value).ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn prime_list_agents(project_cwd: Option<String>) -> Result<Vec<LiveAgentSummary>, String> {
+    let binary = resolve_prime_agent()?;
+    let payload = run_prime_agent_json(&binary, &["list", "--json"])?;
+    let sessions = payload
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let project_canonical = project_cwd
+        .as_deref()
+        .and_then(canonical_path);
+
+    let mut agents = Vec::new();
+    for session in sessions {
+        if string_field(&session, "lifecycle") != "live" {
+            continue;
+        }
+        let cwd = string_field(&session, "cwd");
+        if let Some(ref canonical) = project_canonical {
+            let session_canonical = canonical_path(&cwd);
+            if session_canonical.as_ref() != Some(canonical) {
+                continue;
+            }
+        }
+        let model = session.get("model").and_then(Value::as_object);
+        let model_label = model
+            .map(|model| {
+                format!(
+                    "{}/{}",
+                    model
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown"),
+                    model
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let first_message = string_field(&session, "firstMessage");
+        let summary = string_field(&session, "summary");
+        agents.push(LiveAgentSummary {
+            id: string_field(&session, "id"),
+            active_session_id: string_field(&session, "activeSessionId"),
+            session_id: string_field(&session, "sessionId"),
+            cwd,
+            summary: if summary.is_empty() {
+                first_message.chars().take(72).collect()
+            } else {
+                summary
+            },
+            first_message: first_message.chars().take(160).collect(),
+            model: model_label,
+            lifecycle: string_field(&session, "lifecycle"),
+            message_count: u64_field(&session, "messageCount"),
+            is_streaming: bool_field(&session, "isStreaming"),
+            task_state: string_field(&session, "taskState"),
+        });
+    }
+    Ok(agents)
+}
+
 fn emit_lines<R: std::io::Read + Send + 'static>(app: AppHandle, reader: R, stream: &'static str) {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
@@ -446,6 +595,7 @@ fn prime_rpc_start(
     app: AppHandle,
     manager: tauri::State<RpcManager>,
     cwd: String,
+    observe_agent_id: Option<String>,
 ) -> Result<RuntimeInfo, String> {
     let cwd_path = Path::new(&cwd)
         .canonicalize()
@@ -474,13 +624,27 @@ fn prime_rpc_start(
     let process_path = env::join_paths(search_paths)
         .map_err(|error| format!("Could not prepare the Prime Agent PATH: {error}"))?;
 
-    let mut child = Command::new(&binary)
-        .args(["--mode", "rpc"])
+    let mut command = Command::new(&binary);
+    command
+        .arg("--mode")
+        .arg("rpc")
         .current_dir(&cwd_path)
         .env("PATH", process_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(agent_id) = observe_agent_id.as_deref().filter(|value| !value.is_empty()) {
+        let daemon_socket = resolve_daemon_socket(&binary)?;
+        command
+            .arg("--daemon-socket")
+            .arg(daemon_socket)
+            .arg("--no-session")
+            .arg("--offline");
+        let _ = agent_id;
+    }
+
+    let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start Prime Agent: {error}"))?;
 
@@ -578,6 +742,7 @@ pub fn run() {
             prime_rpc_start,
             prime_rpc_send,
             prime_rpc_stop,
+            prime_list_agents,
             prime_config_status,
             prime_save_provider,
             prime_save_service_credential

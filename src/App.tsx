@@ -1,5 +1,6 @@
-import { FileDiff, Plus, RotateCcw } from "lucide-react";
+import { FileDiff, Plus, Radio, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { AttachSessionDialog } from "./components/AttachSessionDialog";
 import { Composer } from "./components/Composer";
 import { Inspector, type InspectorTab } from "./components/Inspector";
 import { Sidebar } from "./components/Sidebar";
@@ -10,11 +11,14 @@ import { agents, initialTimeline, memories, projects, refinements, schedules as 
 import type { AgentAdapter } from "./runtime/AgentAdapter";
 import { MockAgentAdapter } from "./runtime/MockAgentAdapter";
 import { PrimeRpcAdapter } from "./runtime/PrimeRpcAdapter";
-import type { ExtensionUiRequest, Project, ScheduleEntry, TimelineEvent } from "./types";
+import type { ExtensionUiRequest, LiveAgent, Project, ScheduleEntry, TimelineEvent } from "./types";
 
 type RuntimeStatus = "disconnected" | "connecting" | "idle" | "running" | "waiting" | "error";
+type SessionMode = "pending" | "new" | "observe";
+
 const isTauri = "__TAURI_INTERNALS__" in window;
 const savedProjectPath = isTauri ? localStorage.getItem("prime-agent-project") ?? "" : "";
+const savedObserveAgentId = isTauri ? localStorage.getItem("prime-agent-observe-id") ?? "" : "";
 
 function displayError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -27,13 +31,17 @@ function folderName(path: string) {
 export function App() {
   const [projectPath, setProjectPath] = useState(savedProjectPath);
   const [selectedProject, setSelectedProject] = useState(isTauri ? "local" : "dashboard");
+  const [sessionMode, setSessionMode] = useState<SessionMode>(isTauri && savedProjectPath ? "pending" : "new");
+  const [observeAgentId, setObserveAgentId] = useState(savedObserveAgentId);
+  const [observeLabel, setObserveLabel] = useState(savedObserveAgentId);
+  const [showAttachDialog, setShowAttachDialog] = useState(isTauri && Boolean(savedProjectPath));
   const [activeTab, setActiveTab] = useState<InspectorTab>("agents");
   const [timeline, setTimeline] = useState<TimelineEvent[]>(isTauri ? [] : initialTimeline);
   const [approvalState, setApprovalState] = useState<"pending" | "approved" | "rejected">("pending");
   const [pendingRequest, setPendingRequest] = useState<ExtensionUiRequest | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(true);
   const [schedules, setSchedules] = useState<ScheduleEntry[]>(initialSchedules);
-  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(isTauri && projectPath ? "connecting" : "disconnected");
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(isTauri && projectPath && sessionMode !== "pending" ? "connecting" : "disconnected");
   const [runtimeLabel, setRuntimeLabel] = useState(isTauri ? "Prime Agent" : "Demo runtime");
   const [runtimeDetail, setRuntimeDetail] = useState(isTauri ? "Choose a project to connect" : "Interactive preview");
   const [taskTitle, setTaskTitle] = useState(isTauri ? "New Prime Agent session" : "Fix the flaky billing tests");
@@ -51,17 +59,32 @@ export function App() {
     [projectList, selectedProject],
   );
 
-  const adapter = useMemo<AgentAdapter>(() => isTauri && projectPath ? new PrimeRpcAdapter(projectPath) : new MockAgentAdapter(), [projectPath, runtimeRevision]);
+  const adapter = useMemo<AgentAdapter>(() => {
+    if (!isTauri || !projectPath || sessionMode === "pending") return new MockAgentAdapter();
+    return new PrimeRpcAdapter({
+      cwd: projectPath,
+      observeAgentId: sessionMode === "observe" ? observeAgentId : undefined,
+    });
+  }, [observeAgentId, projectPath, runtimeRevision, sessionMode]);
+
   const visibleAgents = useMemo(() => isTauri ? [{
-    id: "prime-agent",
-    name: "Prime Agent",
-    detail: runtimeStatus === "running" ? "Working in the selected project" : runtimeStatus === "waiting" ? "Waiting for your response" : runtimeStatus === "idle" ? "RPC session ready" : "Runtime unavailable",
+    id: sessionMode === "observe" ? observeAgentId || "prime-agent" : "prime-agent",
+    name: sessionMode === "observe" ? `Live · ${observeLabel || observeAgentId}` : "Prime Agent",
+    detail: sessionMode === "observe"
+      ? "Observing a resident worker via daemon RPC"
+      : runtimeStatus === "running"
+        ? "Working in the selected project"
+        : runtimeStatus === "waiting"
+          ? "Waiting for your response"
+          : runtimeStatus === "idle"
+            ? "RPC session ready"
+            : "Runtime unavailable",
     status: runtimeStatus === "running" ? "live" as const : runtimeStatus === "waiting" ? "waiting" as const : "done" as const,
     depth: 0,
-  }] : timeline.length > 0 ? agents : [], [runtimeStatus, timeline.length]);
+  }] : timeline.length > 0 ? agents : [], [observeAgentId, observeLabel, runtimeStatus, sessionMode, timeline.length]);
 
   useEffect(() => {
-    if (isTauri && !projectPath) return;
+    if (!isTauri || !projectPath || sessionMode === "pending") return;
     let disposed = false;
     const unsubscribe = adapter.subscribe((event) => {
       if (event.type === "timeline") {
@@ -74,7 +97,7 @@ export function App() {
       }
       if (event.type === "connected") {
         setRuntimeLabel(`Prime Agent · ${event.version}`);
-        setRuntimeDetail(event.configured === false ? "RPC connected · model setup required" : "Connected over local RPC");
+        setRuntimeDetail(event.configured === false ? "RPC connected · model setup required" : sessionMode === "observe" ? "Live observer connected" : "Connected over local RPC");
         setRuntimeStatus("idle");
       }
       if (event.type === "status") setRuntimeStatus(event.value);
@@ -84,11 +107,9 @@ export function App() {
       }
       if (event.type === "runtime-error") setRuntimeDetail(event.message);
     });
-    if (isTauri) {
-      setTimeline([]);
-      setRuntimeStatus("connecting");
-      setRuntimeDetail("Starting local RPC process…");
-    }
+    setTimeline([]);
+    setRuntimeStatus("connecting");
+    setRuntimeDetail(sessionMode === "observe" ? "Attaching to live session…" : "Starting local RPC process…");
     void adapter.connect().catch((error) => {
       if (disposed) return;
       const message = displayError(error);
@@ -101,7 +122,7 @@ export function App() {
       unsubscribe();
       void adapter.disconnect();
     };
-  }, [adapter, projectPath]);
+  }, [adapter, projectPath, sessionMode]);
 
   useEffect(() => {
     if (!confirmNewTask) return;
@@ -112,6 +133,24 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [confirmNewTask]);
 
+  function beginSession(mode: SessionMode, agent?: LiveAgent) {
+    if (mode === "observe" && agent) {
+      setSessionMode("observe");
+      setObserveAgentId(agent.id);
+      setObserveLabel(agent.summary || agent.id);
+      setTaskTitle(agent.summary || agent.firstMessage || agent.id);
+      localStorage.setItem("prime-agent-observe-id", agent.id);
+    } else {
+      setSessionMode("new");
+      setObserveAgentId("");
+      setObserveLabel("");
+      setTaskTitle("New Prime Agent session");
+      localStorage.removeItem("prime-agent-observe-id");
+    }
+    setShowAttachDialog(false);
+    setRuntimeRevision((value) => value + 1);
+  }
+
   async function chooseProject() {
     if (!isTauri) return;
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -120,7 +159,16 @@ export function App() {
     localStorage.setItem("prime-agent-project", selected);
     setSelectedProject("local");
     setProjectPath(selected);
-    setTaskTitle("New Prime Agent session");
+    setSessionMode("pending");
+    setShowAttachDialog(true);
+  }
+
+  function openAttachDialog() {
+    if (!projectPath) {
+      void chooseProject();
+      return;
+    }
+    setShowAttachDialog(true);
   }
 
   function toggleSchedule(id: string) {
@@ -172,14 +220,13 @@ export function App() {
   }
 
   function resetSession() {
+    beginSession("new");
     setTimeline([]);
     setPendingRequest(null);
     setApprovalState("pending");
     setDiffExpanded(true);
-    setTaskTitle("New Prime Agent session");
     setActiveTab("agents");
     setConfirmNewTask(false);
-    if (isTauri && projectPath) setRuntimeRevision((value) => value + 1);
   }
 
   function handleNewTask() {
@@ -196,7 +243,7 @@ export function App() {
 
   function reconnect() {
     setRuntimeStatus("connecting");
-    setRuntimeDetail("Restarting local RPC process…");
+    setRuntimeDetail(sessionMode === "observe" ? "Re-attaching to live session…" : "Restarting local RPC process…");
     setRuntimeRevision((value) => value + 1);
   }
 
@@ -206,6 +253,10 @@ export function App() {
   }
 
   const hasChanges = timeline.some((event) => event.type === "diff");
+  const composerDisabled = isTauri && (
+    sessionMode === "pending"
+    || (runtimeStatus !== "idle" && runtimeStatus !== "running" && !(runtimeStatus === "waiting" && pendingRequest && ["input", "editor"].includes(pendingRequest.method)))
+  );
 
   return (
     <main className="app-shell">
@@ -226,9 +277,10 @@ export function App() {
         <div className="workspace-columns">
           <section className="task-panel">
             <header className="task-header">
-              <div><h1>{taskTitle}</h1><span className={`task-status status-${runtimeStatus}`}>{runtimeStatus === "running" ? "Working" : runtimeStatus === "waiting" ? "Needs input" : runtimeStatus === "error" ? "Interrupted" : runtimeStatus === "connecting" ? "Connecting" : "Ready"}</span></div>
+              <div><h1>{taskTitle}</h1><span className={`task-status status-${runtimeStatus}`}>{runtimeStatus === "running" ? "Working" : runtimeStatus === "waiting" ? "Needs input" : runtimeStatus === "error" ? "Interrupted" : runtimeStatus === "connecting" ? "Connecting" : sessionMode === "observe" ? "Observing" : "Ready"}</span></div>
               <nav>
                 {runtimeStatus === "error" && <button className="task-action" onClick={reconnect} type="button"><RotateCcw size={14} />Reconnect</button>}
+                {isTauri && projectPath && <button className="task-action" onClick={openAttachDialog} type="button"><Radio size={14} />Attach live</button>}
                 {hasChanges && <button className="task-action" onClick={reviewChanges} type="button"><FileDiff size={14} />Review changes</button>}
                 <button className="task-action" onClick={handleNewTask} type="button"><Plus size={15} />New task</button>
               </nav>
@@ -247,10 +299,22 @@ export function App() {
               />
             </div>
             <Composer
-              disabled={isTauri && runtimeStatus !== "idle" && runtimeStatus !== "running" && !(runtimeStatus === "waiting" && pendingRequest && ["input", "editor"].includes(pendingRequest.method))}
-              modeLabel={pendingRequest && ["input", "editor"].includes(pendingRequest.method) ? "Reply" : runtimeStatus === "running" ? "Steer" : "Default"}
+              disabled={composerDisabled}
+              modeLabel={pendingRequest && ["input", "editor"].includes(pendingRequest.method) ? "Reply" : runtimeStatus === "running" ? "Steer" : sessionMode === "observe" ? "Steer live" : "Default"}
               onSend={(message) => void handleSend(message)}
-              placeholder={pendingRequest && ["input", "editor"].includes(pendingRequest.method) ? pendingRequest.placeholder ?? pendingRequest.title : runtimeStatus === "connecting" ? "Connecting to Prime Agent…" : runtimeStatus === "error" ? "Reconnect by choosing a project" : "Ask Prime Agent to work in this project"}
+              placeholder={
+                sessionMode === "pending"
+                  ? "Choose how to connect…"
+                  : pendingRequest && ["input", "editor"].includes(pendingRequest.method)
+                    ? pendingRequest.placeholder ?? pendingRequest.title
+                    : runtimeStatus === "connecting"
+                      ? sessionMode === "observe" ? "Attaching to live session…" : "Connecting to Prime Agent…"
+                      : runtimeStatus === "error"
+                        ? "Reconnect or attach to a live session"
+                        : sessionMode === "observe"
+                          ? "Steer the running agent in this project"
+                          : "Ask Prime Agent to work in this project"
+              }
             />
           </section>
           <Inspector
@@ -271,11 +335,22 @@ export function App() {
           <section className="onboarding-card">
             <span className="eyebrow">LOCAL RPC</span>
             <h1>Give Prime Agent a workspace</h1>
-            <p>Choose a project folder. Prime Agent will run inside it with your user permissions, and this window will stream its session, tools, and requests.</p>
+            <p>Choose a project folder. You can attach to a running agent or start a new session without spawning extra Composer windows.</p>
             <button className="primary-button" onClick={() => void chooseProject()} type="button">Choose project folder</button>
-            <small>You stay in control of extension confirmation requests.</small>
+            <small>Live attach uses the daemon observer and reuses the existing worker.</small>
           </section>
         </div>
+      )}
+      {isTauri && showAttachDialog && projectPath && (
+        <AttachSessionDialog
+          onAttach={(agent) => beginSession("observe", agent)}
+          onClose={() => {
+            setShowAttachDialog(false);
+            if (sessionMode === "pending") beginSession("new");
+          }}
+          onNewSession={() => beginSession("new")}
+          projectPath={projectPath}
+        />
       )}
       <SettingsCenter
         onClose={() => setSettingsOpen(false)}

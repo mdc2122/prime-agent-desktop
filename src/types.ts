@@ -60,6 +60,20 @@ export type ScheduleEntry = {
   enabled: boolean;
 };
 
+export type LiveAgent = {
+  id: string;
+  activeSessionId: string;
+  sessionId: string;
+  cwd: string;
+  summary: string;
+  firstMessage: string;
+  model: string;
+  lifecycle: string;
+  messageCount: number;
+  isStreaming: boolean;
+  taskState: string;
+};
+
 export type AgentEvent =
   | { type: "connected"; version: string; configured?: boolean }
   | { type: "timeline"; event: TimelineEvent; operation?: "append" | "replace" }

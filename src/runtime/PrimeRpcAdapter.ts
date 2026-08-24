@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AgentEvent, ExtensionUiRequest } from "../types";
+import type { AgentEvent, ExtensionUiRequest, TimelineEvent } from "../types";
 import type { AgentAdapter } from "./AgentAdapter";
 
 type JsonObject = Record<string, unknown>;
@@ -13,6 +13,11 @@ type PendingCommand = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+export type PrimeRpcAdapterOptions = {
+  cwd: string;
+  observeAgentId?: string;
+};
+
 const now = () => new Date().toLocaleTimeString([], { hour12: false });
 const asObject = (value: unknown): JsonObject | null =>
   typeof value === "object" && value !== null ? value as JsonObject : null;
@@ -22,7 +27,9 @@ function textFromContent(value: unknown): string {
   if (!Array.isArray(value)) return "";
   return value.map((item) => {
     const block = asObject(item);
-    return block?.type === "text" && typeof block.text === "string" ? block.text : "";
+    if (block?.type === "text" && typeof block.text === "string") return block.text;
+    if (block?.type === "thinking" && typeof block.thinking === "string") return "";
+    return "";
   }).filter(Boolean).join("\n");
 }
 
@@ -41,6 +48,41 @@ function resultText(value: unknown): string {
   return text.length > 1200 ? `${text.slice(0, 1200)}…` : text;
 }
 
+function messageTime(message: JsonObject): string {
+  if (typeof message.timestamp === "number") {
+    return new Date(message.timestamp).toLocaleTimeString([], { hour12: false });
+  }
+  return now();
+}
+
+function timelineFromMessage(message: JsonObject, index: number): TimelineEvent[] {
+  const role = String(message.role ?? "");
+  const time = messageTime(message);
+  if (role === "user") {
+    const detail = textFromContent(message.content);
+    if (!detail) return [];
+    return [{ id: `hist-user-${index}`, time, type: "user", title: "You", detail }];
+  }
+  if (role === "assistant") {
+    const detail = textFromContent(message.content);
+    if (!detail) return [];
+    return [{ id: `hist-assistant-${index}`, time, type: "thought", title: "Prime Agent", detail, status: "success" }];
+  }
+  if (role === "bashExecution") {
+    const command = typeof message.command === "string" ? message.command : "bash";
+    const output = typeof message.output === "string" ? message.output : "";
+    return [{
+      id: `hist-bash-${index}`,
+      time,
+      type: "tool",
+      title: command,
+      detail: output.length > 1200 ? `${output.slice(0, 1200)}…` : output,
+      status: message.isError ? "failed" : "success",
+    }];
+  }
+  return [];
+}
+
 export class PrimeRpcAdapter implements AgentAdapter {
   private listeners = new Set<(event: AgentEvent) => void>();
   private unlisten: UnlistenFn[] = [];
@@ -53,7 +95,11 @@ export class PrimeRpcAdapter implements AgentAdapter {
   private running = false;
   private connected = false;
 
-  constructor(private readonly cwd: string) {}
+  constructor(private readonly options: PrimeRpcAdapterOptions) {}
+
+  get observeAgentId() {
+    return this.options.observeAgentId;
+  }
 
   async connect(): Promise<void> {
     const outputUnlisten = await listen<OutputPayload>("prime-rpc-output", ({ payload }) => this.handleOutput(payload));
@@ -67,8 +113,35 @@ export class PrimeRpcAdapter implements AgentAdapter {
     this.unlisten.push(outputUnlisten, exitUnlisten);
 
     try {
-      const runtime = await invoke<RuntimeInfo>("prime_rpc_start", { cwd: this.cwd });
+      const runtime = await invoke<RuntimeInfo>("prime_rpc_start", {
+        cwd: this.options.cwd,
+        observeAgentId: this.options.observeAgentId ?? null,
+      });
       this.connected = true;
+
+      if (this.options.observeAgentId) {
+        await this.attachObserver(this.options.observeAgentId);
+        this.emit({
+          type: "connected",
+          version: `Observing ${this.options.observeAgentId}`,
+          configured: true,
+        });
+        this.emit({ type: "status", value: "idle" });
+        this.emit({
+          type: "timeline",
+          event: {
+            id: `runtime-${runtime.pid}`,
+            time: now(),
+            type: "checkpoint",
+            title: "Attached to live session",
+            detail: this.options.cwd,
+            meta: this.options.observeAgentId,
+            status: "success",
+          },
+        });
+        return;
+      }
+
       const state = await this.command("get_state");
       const data = asObject(state.data);
       const model = asObject(data?.model);
@@ -96,8 +169,26 @@ export class PrimeRpcAdapter implements AgentAdapter {
     }
   }
 
+  private async attachObserver(activeSessionId: string) {
+    const response = await this.command("observe", { activeSessionId });
+    const data = asObject(response.data);
+    const messages = Array.isArray(data?.messages) ? data.messages : [];
+    messages.forEach((message, index) => {
+      const object = asObject(message);
+      if (!object) return;
+      for (const event of timelineFromMessage(object, index)) {
+        this.emit({ type: "timeline", event });
+      }
+    });
+  }
+
   async disconnect(): Promise<void> {
     this.connected = false;
+    if (this.options.observeAgentId) {
+      await invoke("prime_rpc_send", {
+        command: { type: "unobserve", activeSessionId: this.options.observeAgentId },
+      }).catch(() => undefined);
+    }
     this.rejectPending("Prime Agent RPC disconnected.");
     await invoke("prime_rpc_stop").catch(() => undefined);
     this.unlisten.splice(0).forEach((dispose) => dispose());
@@ -106,6 +197,14 @@ export class PrimeRpcAdapter implements AgentAdapter {
   async sendPrompt(prompt: string): Promise<void> {
     if (!this.connected) throw new Error("Prime Agent RPC is not connected.");
     this.emit({ type: "timeline", event: { id: `prompt-${Date.now()}`, time: now(), type: "user", title: "You", detail: prompt } });
+    if (this.options.observeAgentId) {
+      await this.command("send_message", {
+        targetActiveSessionId: this.options.observeAgentId,
+        message: prompt,
+        deliveryMode: this.running ? "steer" : "auto",
+      });
+      return;
+    }
     await this.command("prompt", { message: prompt, ...(this.running ? { streamingBehavior: "steer" } : {}) });
   }
 
@@ -189,6 +288,26 @@ export class PrimeRpcAdapter implements AgentAdapter {
 
   private handleEvent(event: JsonObject) {
     const type = String(event.type ?? "");
+    if (type === "observed_session_event") {
+      const inner = asObject(event.event);
+      if (inner) this.handleEvent(inner);
+      return;
+    }
+    if (type === "observed_session_closed") {
+      this.emit({
+        type: "timeline",
+        event: {
+          id: `observed-closed-${Date.now()}`,
+          time: now(),
+          type: "checkpoint",
+          title: "Observed session closed",
+          detail: String(event.activeSessionId ?? "unknown"),
+          status: "failed",
+        },
+      });
+      this.emit({ type: "status", value: "idle" });
+      return;
+    }
     if (type === "agent_start") {
       this.running = true;
       this.runId += 1;
