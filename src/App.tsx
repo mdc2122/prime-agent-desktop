@@ -98,27 +98,30 @@ export function App() {
 
   const projectList = useMemo<Project[]>(() => {
     if (!isTauri) return projects;
-    const items: Project[] = [];
-    if (remoteTarget) {
-      items.push({
+    const remoteDisplay = remoteTarget ?? STUDIO2_REMOTE_DEFAULT;
+    const remoteConfigured = Boolean(remoteTarget);
+    const localConfigured = Boolean(localProjectPath);
+    return [
+      {
         id: "remote",
-        name: remoteProjectLabel(remoteTarget),
-        branch: `ssh ${remoteTarget.sshHost}`,
-        status: activeWorkspace === "remote" ? "active" : "idle",
-        path: remoteTarget.remoteCwd,
-        remote: remoteTarget,
-      });
-    }
-    if (localProjectPath) {
-      items.push({
+        name: remoteProjectLabel(remoteDisplay),
+        branch: remoteConfigured ? `ssh ${remoteDisplay.sshHost}` : "studio2 · click to connect",
+        status: activeWorkspace === "remote" && remoteConfigured ? "active" : "idle",
+        path: remoteDisplay.remoteCwd,
+        remote: remoteDisplay,
+        configured: remoteConfigured,
+        workspaceKind: "remote",
+      },
+      {
         id: "local",
-        name: folderName(localProjectPath),
-        branch: "this Mac",
-        status: activeWorkspace === "local" ? "active" : "idle",
-        path: localProjectPath,
-      });
-    }
-    return items;
+        name: localConfigured ? folderName(localProjectPath) : "Local project",
+        branch: localConfigured ? "this Mac" : "choose folder",
+        status: activeWorkspace === "local" && localConfigured ? "active" : "idle",
+        path: localProjectPath || undefined,
+        configured: localConfigured,
+        workspaceKind: "local",
+      },
+    ];
   }, [activeWorkspace, localProjectPath, remoteTarget]);
 
   const project = useMemo(
@@ -309,8 +312,20 @@ export function App() {
   }
 
   function handleSelectProject(id: string) {
-    if (id === "local" || id === "remote") {
-      switchWorkspace(id);
+    if (id === "remote") {
+      if (!remoteTarget) {
+        void connectStudio2Remote();
+        return;
+      }
+      switchWorkspace("remote");
+      return;
+    }
+    if (id === "local") {
+      if (!localProjectPath) {
+        void chooseProject();
+        return;
+      }
+      switchWorkspace("local");
     }
   }
 
@@ -415,7 +430,6 @@ export function App() {
     sessionMode === "pending"
     || (runtimeStatus !== "idle" && runtimeStatus !== "running" && !(runtimeStatus === "waiting" && pendingRequest && ["input", "editor"].includes(pendingRequest.method)))
   );
-  const hasWorkspace = Boolean(localProjectPath || remoteTarget);
 
   return (
     <main className="app-shell">
@@ -489,23 +503,6 @@ export function App() {
           />
         </div>
       </section>
-      {isTauri && !hasWorkspace && (
-        <div className="onboarding-backdrop">
-          <section className="onboarding-card">
-            <span className="eyebrow">CONNECT</span>
-            <h1>Monitor Prime Agent workspaces</h1>
-            <p>Add local sessions on this Mac and studio2 factory sessions over Tailscale SSH. Switch between them in the sidebar anytime.</p>
-            <div className="onboarding-actions">
-              <button className="primary-button" onClick={() => void connectStudio2Remote()} type="button">
-                <Monitor size={14} />
-                studio2 factory (remote)
-              </button>
-              <button className="secondary-button" onClick={() => void chooseProject()} type="button">Local project folder</button>
-            </div>
-            <small>Remote observe uses SSH to studio2&apos;s prime-agent daemon. Attach only — never start a new session on studio2 from here.</small>
-          </section>
-        </div>
-      )}
       {isTauri && showAddWorkspaceDialog && (
         <div className="onboarding-backdrop" onMouseDown={(event) => event.target === event.currentTarget && setShowAddWorkspaceDialog(false)}>
           <section aria-labelledby="add-workspace-title" aria-modal="true" className="onboarding-card" role="dialog">

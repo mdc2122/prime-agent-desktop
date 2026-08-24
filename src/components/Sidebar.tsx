@@ -6,6 +6,7 @@ import {
   Folder,
   LayoutGrid,
   MessageSquarePlus,
+  Monitor,
   Plus,
   Search,
 } from "lucide-react";
@@ -64,22 +65,26 @@ export function Sidebar({ projects, selectedProject, onSelectProject, onAddProje
           </label>
 
           <div className="pane-heading">
-            <span>Projects</span>
-            <button aria-label="Add project" onClick={onAddProject} type="button"><Plus size={15} /></button>
+            <span>Workspaces</span>
+            <button aria-label="Add workspace" onClick={onAddProject} type="button"><Plus size={15} /></button>
           </div>
 
           <div className="project-list">
             {visibleProjects.map((project) => (
               <button
-                className={`project-row ${selectedProject === project.id ? "selected" : ""}`}
+                className={`project-row ${selectedProject === project.id ? "selected" : ""} ${project.configured === false ? "unconfigured" : ""}`}
                 key={project.id}
                 onClick={() => onSelectProject(project.id)}
                 type="button"
               >
-                <Folder size={15} />
+                {project.workspaceKind === "remote" ? <Monitor size={15} /> : <Folder size={15} />}
                 <span className="project-copy">
                   <strong>{project.name}</strong>
-                  <small><GitBranch size={11} />{project.branch}</small>
+                  <small>
+                    {project.workspaceKind === "remote" ? <Monitor size={11} /> : <GitBranch size={11} />}
+                    {project.branch}
+                    {project.configured === false && <span className="project-connect-hint">Connect</span>}
+                  </small>
                 </span>
               </button>
             ))}

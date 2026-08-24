@@ -11,6 +11,8 @@ export type Project = {
   status: "active" | "idle";
   path?: string;
   remote?: RemoteTarget;
+  configured?: boolean;
+  workspaceKind?: "local" | "remote";
 };
 
 export type AgentNode = {

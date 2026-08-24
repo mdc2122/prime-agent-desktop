@@ -74,10 +74,14 @@ button:focus-visible, input:focus-visible { outline: 2px solid color-mix(in srgb
 .project-row:hover { background: #15181a; }
 .project-row.selected { color: white; background: #1a1d20; }
 .project-row.selected::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: var(--accent); }
-.project-row > svg { margin-top: 1px; }
+.project-row.unconfigured { color: #9aa0a4; }
+.project-row.unconfigured:hover { color: #d8dbdd; }
+.project-row > svg { margin-top: 1px; flex-shrink: 0; }
 .project-copy { display: flex; flex-direction: column; min-width: 0; gap: 6px; }
 .project-copy strong { font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .project-copy small { display: flex; align-items: center; gap: 5px; color: #787f83; font-size: 10px; }
+.project-connect-hint { margin-left: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid #4a5054; color: #b8bcc0; font-size: 9px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; }
+.project-row.unconfigured.selected .project-connect-hint { border-color: color-mix(in srgb, var(--accent) 55%, #4a5054); color: #f0c4c0; }
 .runtime-card { margin: auto 10px 0; position: relative; min-height: 61px; border-radius: 7px; border: 1px solid #373c40; background: #16191b; color: #d8dbdd; padding: 11px 28px 10px 11px; text-align: left; cursor: pointer; }
 .runtime-card span { display: block; font-size: 11px; white-space: nowrap; }
 .runtime-card span i, .running-state i, .section-heading span i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--mint); margin-right: 7px; box-shadow: 0 0 8px rgb(82 201 142 / 40%); }
